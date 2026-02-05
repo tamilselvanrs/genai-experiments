@@ -1,0 +1,213 @@
+---
+export const prerender = true;
+---
+
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NFC Log</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        padding: 18px;
+        max-width: 520px;
+        margin: 0 auto;
+      }
+      button {
+        font-size: 18px;
+        padding: 12px 16px;
+        border-radius: 12px;
+        width: 100%;
+      }
+      .status {
+        margin-top: 14px;
+        font-size: 16px;
+        line-height: 1.4;
+      }
+      .hint {
+        margin-top: 8px;
+        font-size: 13px;
+        opacity: 0.75;
+      }
+      .meta {
+        margin-top: 10px;
+        font-size: 12px;
+        opacity: 0.75;
+        word-break: break-all;
+      }
+    </style>
+  </head>
+
+  <body>
+    <h2>Nanny NFC Log</h2>
+    <p>Tap the NFC tag on arrival and exit.</p>
+
+    <button id="start">Add an Entry</button>
+
+    <div class="status" id="status">Ready.</div>
+    <div class="hint" id="hint"></div>
+    <div class="meta" id="meta"></div>
+
+    <script is:inline>
+      /**
+       * Set PAGE_SLUG to match your route slug if you enable NFC_ALLOWED_SLUG in the API.
+       * If you do not use slug gating, set it to undefined.
+       */
+      const PAGE_SLUG = "363103f13bee36"; // <-- change or set to undefined
+      const DEVICE_LABEL = "Home-OnePlus7"; // <-- optional label
+
+      const startBtn = document.getElementById("start");
+      const statusEl = document.getElementById("status");
+      const hintEl = document.getElementById("hint");
+      const metaEl = document.getElementById("meta");
+
+      function setStatus(msg) { statusEl.textContent = msg; }
+      function setHint(msg) { hintEl.textContent = msg || ""; }
+      function setMeta(msg) { metaEl.textContent = msg || ""; }
+
+      function setCTA(label, disabled) {
+        startBtn.textContent = label;
+        startBtn.disabled = disabled;
+      }
+
+      function fmt(ts = new Date()) {
+        const day = ts.getDate();
+        const suffix =
+          (day % 10 === 1 && day % 100 !== 11) ? "st" :
+          (day % 10 === 2 && day % 100 !== 12) ? "nd" :
+          (day % 10 === 3 && day % 100 !== 13) ? "rd" : "th";
+
+        const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+
+        let hours = ts.getHours();
+        const minutes = String(ts.getMinutes()).padStart(2, "0");
+        const ampm = hours >= 12 ? "PM" : "AM";
+
+        hours = hours % 12;
+        hours = hours === 0 ? 12 : hours;
+
+        return `${day}${suffix} ${months[ts.getMonth()]}, ${hours}:${minutes} ${ampm}`;
+      }
+
+      function decodeDataViewToString(dataView, encoding = "utf-8") {
+        const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength);
+        return new TextDecoder(encoding).decode(bytes);
+      }
+
+      function readFirstTextRecord(message) {
+        for (const record of message.records) {
+          if (record.recordType === "text") {
+            if (typeof record.data === "string") return record.data;
+            const enc = record.encoding || "utf-8";
+            return decodeDataViewToString(record.data, enc);
+          }
+        }
+        return null;
+      }
+
+      async function postEvent(tagText) {
+        const payload = {
+          tagText,
+          deviceLabel: DEVICE_LABEL,
+          clientTime: new Date().toISOString(),
+          userAgent: navigator.userAgent,
+          pageSlug: PAGE_SLUG,
+          eventId: (crypto && crypto.randomUUID) ? crypto.randomUUID() : ""
+        };
+
+        const res = await fetch("/api/nfc-log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.error || "Failed to log");
+        return data;
+      }
+
+      // One-shot scan (true stop via AbortController)
+      let isBusy = false;
+      let controller = null;
+
+      function resetToReady() {
+        isBusy = false;
+        controller = null;
+        setCTA("Add an Entry", false);
+        setHint("");
+      }
+
+      async function oneShotScan() {
+        if (isBusy) return;
+
+        if (!("NDEFReader" in window)) {
+          setStatus("Web NFC not supported. Use Chrome on Android.");
+          return;
+        }
+
+        isBusy = true;
+        setCTA("Scanning…", true);
+        setStatus("Starting scanner…");
+        setHint("Hold on…");
+
+        try {
+          const reader = new NDEFReader();
+          controller = new AbortController();
+
+          const timeoutMs = 15000;
+          const t = setTimeout(() => {
+            try { controller?.abort(); } catch {}
+            setStatus("Timed out. Press “Add an Entry” again.");
+            setHint("");
+            resetToReady();
+          }, timeoutMs);
+
+          const onReading = async (event) => {
+            clearTimeout(t);
+            try {
+              controller.abort(); // stop scanning immediately
+              setStatus("Logging…");
+              setHint("");
+
+              const tagText = readFirstTextRecord(event.message);
+              if (!tagText) throw new Error("No NDEF text record found on tag.");
+              if (!tagText.startsWith("HOME_")) throw new Error("Unexpected tag.");
+
+              await postEvent(tagText);
+
+              setStatus(`✅ Entry successful — ${fmt(new Date())}`);
+              setMeta(`tag="${tagText}"`);
+              resetToReady();
+            } catch (e) {
+              setStatus("❌ Failed — " + (e?.message || String(e)));
+              setHint("Press “Add an Entry” to try again.");
+              resetToReady();
+            } finally {
+              reader.removeEventListener("reading", onReading);
+            }
+          };
+
+          reader.addEventListener("reading", onReading, { once: true });
+
+          await reader.scan({ signal: controller.signal });
+
+          // only show "ready" after scan is active
+          setStatus("✅ Ready. Take the phone near NFC TAG");
+          setHint("Tip: tap the BACK of the phone to the tag.");
+
+        } catch (e) {
+          if (e?.name === "AbortError") return;
+          const msg = e?.name ? `${e.name}: ${e.message || ""}`.trim() : (e?.message || String(e));
+          setStatus("❌ Could not start scan — " + msg);
+          setHint("Press “Add an Entry” to try again.");
+          resetToReady();
+        }
+      }
+
+      startBtn.addEventListener("click", oneShotScan);
+      resetToReady();
+      setStatus("Ready.");
+    </script>
+  </body>
+</html>
